@@ -116,16 +116,26 @@ def turn_away(env: ManagerBasedRlEnv, target_yaw: float = 3.14159265) -> torch.T
     return 0.5 * (1.0 + torch.cos(err))
 
 
-def claws_raised(env: ManagerBasedRlEnv, lo: float = 0.90,
-                 hi: float = 1.20) -> torch.Tensor:
-    """v2: ramp of the joint-space arm signal (`_arm_signal`) from `lo` to
-    `hi` — 0 with the claws at mid-stow, 1 once both shoulder pitches hold
-    at/through the FK-measured raised value (-3.2 ± 0.15). The v1 palm-z
-    cone it replaces could never fire (palm max +0.006 m vs the 0.05 line),
-    which is the recorded reason the first crown run scored zero for
-    2000 iterations. The name of the parameter pair mirrors `CrownPumps`
-    so one raised line is stated once per consumer."""
-    return ((_arm_signal(env) - lo) / (hi - lo)).clamp(0.0, 1.0)
+def claws_raised(env: ManagerBasedRlEnv, lo: float = 1.10, hi: float = 1.60,
+                 cap_steps: int = 250) -> torch.Tensor:
+    """v4: the raised-claws ramp, but it pays only for the first
+    `cap_steps` of each episode (5 s of the 20 s).
+
+    v3's cap failure mode explained: with claws paying 4/step *forever*, a
+    press-down costs ~600 episode-total reward to earn a 6-point pump event —
+    the policy correctly refuses the excursion, and pumps stay at 0 (v3 run:
+    claws 3.989 saturated, pumps 0.0000 through 4000 iterations). Capping
+    the raise income makes the choreography phase-local and monotone:
+    raise first (early income), then holding high pays nothing, the dip
+    costs nothing, pump events (+6 each) are PURE gain, and three of them
+    unlock `crown_carry` at 8/step for the rest of the episode. The gradient
+    chain raise -> dip -> pump -> carry now points forward at every step.
+    `env.episode_length_buf` counts policy steps since the env's last reset
+    (`manager_based_rl_env.py:453`), so the cap is per-episode, not global.
+    """
+    ramp = ((_arm_signal(env) - lo) / (hi - lo)).clamp(0.0, 1.0)
+    gate = (env.episode_length_buf <= cap_steps).float()
+    return ramp * gate
 
 
 class CrownPumps(ManagerTermBase):
