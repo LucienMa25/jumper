@@ -32,7 +32,12 @@ def agent_cfg() -> RslRlOnPolicyRunnerCfg:
         critic_hidden_dims=(512, 256, 128, 64),
         init_std=1.0,
         # ── PPO ──
-        entropy_coef=0.005,
+        # v3: 0.005 → 0.02. The v2 run reached std 0.11 with claws saturated
+        # and BOTH other celebration terms (turn, pumps) dead — exploration
+        # collapsed onto the one reachable gradient and froze. The family's
+        # entropy served dunk's walk-to-ball basin fine; crown's choreography
+        # needs a wider basin (a heading, then an oscillation) to discover.
+        entropy_coef=0.02,
         learning_rate=1.0e-3,
         desired_kl=0.01,
         gamma=0.99,
