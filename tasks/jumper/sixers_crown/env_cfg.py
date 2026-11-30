@@ -29,15 +29,20 @@ from pathlib import Path
 from mjlab.managers.reward_manager import RewardTermCfg
 
 from ..flat.env_cfg import env_cfg as _flat_env_cfg
-from .mdp.terms import CrownPumps, claws_raised, turn_away
+from .mdp.terms import CrownPumps, claws_raised, crown_carry, turn_away
 
 
 def env_cfg(asset: Path | None = None, play: bool = False):
     cfg = _flat_env_cfg(asset=asset, play=play)
 
     # ── the celebration terms, on top of the standing budget ──
+    # v3: turn_away doubled (2→4). The v2 run proved claws is *learnable* at
+    # this budget (3.99/4.0 saturated by 2000 iters) but heading never moved
+    # off the spawn (0.0003) — with std collapsed to 0.11 the cheapest
+    # gradient won first and froze everything else; heading needed to outbid
+    # comfort on its own term. Entropy raised in rl_cfg to match.
     cfg.rewards["turn_away"] = RewardTermCfg(
-        func=turn_away, weight=2.0, params={"target_yaw": 3.14159265})
+        func=turn_away, weight=4.0, params={"target_yaw": 3.14159265})
     # v2 (2026-11-26): claws and pumps moved from palm-z to the shoulder
     # pitch. The FK sweep showed the palm cannot clear the trunk by the old
     # 0.05 m line (global max +0.006), so v1's two loud terms could not fire
@@ -56,6 +61,16 @@ def env_cfg(asset: Path | None = None, play: bool = False):
     cfg.rewards["crown_pumps"] = RewardTermCfg(
         func=CrownPumps, weight=6.0,
         params={"hi": 1.60, "lo": 0.90, "target": 3})
+    # v3 (the pump-economics fix, see `crown_carry`'s docstring): claws
+    # held-static paid ~4/step forever and a pump costs ~50 steps of it —
+    # v2's 3.99/0.00/0.00 line (claws saturated, pumps AND turn never fired)
+    # is that arithmetic playing out exactly as written. `crown_carry` pays
+    # the raised cone at 8.0 ONLY after three counted pumps: the full
+    # choreography becomes the richest standing posture, and the static hold
+    # it displaces (4.0) only the starting basin it was.
+    cfg.rewards["crown_carry"] = RewardTermCfg(
+        func=crown_carry, weight=8.0, params={"hi": 1.60, "lo": 1.10,
+                                              "required": 3})
 
     # ── v2b: THE ARM JOINS THE ACTION PROPERLY ────────────────────────────
     # The FK fix alone was not enough: every actuator here runs the family's
