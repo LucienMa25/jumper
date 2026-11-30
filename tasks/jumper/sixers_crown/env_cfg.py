@@ -72,6 +72,21 @@ def env_cfg(asset: Path | None = None, play: bool = False):
         func=crown_carry, weight=8.0, params={"hi": 1.60, "lo": 1.10,
                                               "required": 3})
 
+    # ── v4: zero the standing-comfort trackers (the dunk v5 lesson) ────────
+    # The flat base pays track_linear 2.0 + track_angular 2.0 for following
+    # the (pinned-zero) twist command — a ~4/step standing bonus that fights
+    # the celebration head-on: turning away IS deviating from the zero yaw
+    # command, and a press-down perturbs the stance. v3 measured the result:
+    # turn_away crawled 0.0003 -> 0.006 despite the weight raise, because it
+    # had to outbid the tracker pair's *sum* from the wrong side. dunk hit
+    # the identical wall at v4 and zeroed these terms at v5 ("they no longer
+    # describe the task's goal, they oppose it"); crown is doing it now.
+    # The safety floor stays: upright/pose/dof limits/self-collision, and
+    # fell_over termination.
+    for comfort in ("track_linear_velocity", "track_angular_velocity"):
+        if comfort in cfg.rewards:
+            cfg.rewards[comfort].weight = 0.0
+
     # ── v2b: THE ARM JOINS THE ACTION PROPERLY ────────────────────────────
     # The FK fix alone was not enough: every actuator here runs the family's
     # position scale 0.25, so a policy action of ±1 moves J1 only ±0.25 rad
