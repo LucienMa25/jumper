@@ -165,4 +165,35 @@ class CrownPumps(ManagerTermBase):
         fell = self._was_up & (lift < self.lo)     # a press-down completed
         self._was_up = lift > self.hi
         self._count += fell.long()
+        # v3: publish the running tally for `crown_carry` (same tensor object,
+        # live-read — one counter, two consumers, stated once per choreography)
+        env._crown_pump_count = self._count
         return (fell & (self._count <= self.target)).float()
+
+
+def crown_carry(env: ManagerBasedRlEnv, hi: float = 1.60, lo: float = 1.10,
+                required: int = 3) -> torch.Tensor:
+    """v3 (the pump economics fix): the raised-claws cone, but it pays **only
+    after the counted pumps are complete**.
+
+    Why this exists: v2 measured that a fully raised claw held forever pays
+    `claws_raised` every step of a 20 s episode (~4000 total), while one pump
+    costs ~50 steps of halved income to earn a weight-6 event — *holding
+    still is the rational optimum and pumping is arithmetic nonsense*. The
+    run confirmed it: claws saturated at 3.99/4.0, pumps exactly 0. This
+    term inverts the payoff — the cheap chair of static holding pays only
+    the modest `claws_raised` during the press cycles; the FULL crown income
+    unlocks behind the three pumps, so the choreography becomes strictly
+    richer than either of its shortcuts. `required` matches `CrownPumps`
+    `target`, and the cone lines match that term's `hi`/`lo` pair: one
+    raised line, three consumers, all stated.
+
+    The counter is published by `CrownPumps.__call__` (`env._crown_pump_count`);
+    before this term has ever run (a fresh env, first calls) it is zero, which
+    is the correct "no crown yet" reading.
+    """
+    count = getattr(env, '_crown_pump_count', None)
+    done = (count >= required).float() if count is not None else torch.zeros(
+        env.num_envs, device=env.device)
+    cone = ((_arm_signal(env) - lo) / (hi - lo)).clamp(0.0, 1.0)
+    return cone * done
