@@ -58,9 +58,18 @@ def env_cfg(asset: Path | None = None, play: bool = False):
     # comfortably inside this hysteresis band.
     cfg.rewards["claws_raised"] = RewardTermCfg(
         func=claws_raised, weight=4.0, params={"lo": 1.10, "hi": 1.60})
+    # v5: crown_pumps is now the DENSE cycle term (the detector it always
+    # claimed to be was broken — see the class docstring: `was_up` was
+    # overwritten every step so the crossing could never fire, four runs of
+    # "pumps 0.0000" were this bug, not economics). It pays phase velocity
+    # (press-down while latched up, raise-back after the `lo` crossing,
+    # clamped at v_full=0.02 signal/step ~ the PD's committed rate) plus the
+    # 1.0 crossing event, and goes silent after `target` cycles where
+    # `crown_carry` takes the hold over. Weight 8: the term now carries the
+    # choreography's bulk income, not just its checkpoints.
     cfg.rewards["crown_pumps"] = RewardTermCfg(
-        func=CrownPumps, weight=6.0,
-        params={"hi": 1.60, "lo": 0.90, "target": 3})
+        func=CrownPumps, weight=8.0,
+        params={"hi": 1.60, "lo": 0.90, "target": 3, "v_full": 0.02})
     # v3 (the pump-economics fix, see `crown_carry`'s docstring): claws
     # held-static paid ~4/step forever and a pump costs ~50 steps of it —
     # v2's 3.99/0.00/0.00 line (claws saturated, pumps AND turn never fired)
