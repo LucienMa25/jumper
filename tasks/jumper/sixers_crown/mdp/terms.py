@@ -139,29 +139,45 @@ def claws_raised(env: ManagerBasedRlEnv, lo: float = 1.10, hi: float = 1.60,
 
 
 class CrownPumps(ManagerTermBase):
-    """Count pumps on the joint-space arm signal: a fall below the lowered
-    line followed by a rise back over the raised line. 1.0 per pump, and
-    nothing after the third.
+    """The pump cycle: dense phase velocity, plus the counted crossing.
 
-    Hysteresis (up at `hi`, down at `lo`) keeps the crossings honest against
-    jitter — in joint space the lines are 0.3 rad apart, an order of
-    magnitude above stance noise. The ceiling is the choreography: an
-    unbounded oscillator is the cheaper thing to farm, so pay stops at
-    `target` — that is what makes the robot *hold still* after three.
+    v5 (2026-12-01, THE BUG): v1-v4 all counted pumps exactly zero, and four
+    training runs blamed economics, exploration, or comfort terms. All wrong:
+    the event itself was **physically unfireable**. v4's detector required
+    `was_up & lift < lo` while overwriting `was_up = lift > hi` *every step*:
+    a lowering arm leaves `hi` dozens of steps before it reaches `lo` (the PD
+    traverses the 0.7 gap at ~0.013/step), so `was_up` was always False by the
+    time the crossing happened. No policy, however willing, could ever score
+    a pump. The hysteresis now LATCHES: `was_up` survives the middle band and
+    clears only at the `lo` crossing itself — the textbook Schmitt trigger the
+    v2 docstring always claimed this was.
 
-    v2: signal switched from palm-z (unreachable, see `claws_raised`) to
-    `_arm_signal`; `hi`/`lo` are now signal units (J1 -3.0 / -2.7).
+    v5b (the dense ladder, the dunk `ball_progress` lesson): the fix above
+    makes a pump possible; this makes it *discoverable*. A press-down is
+    ~140 steps of movement that previously paid nothing until its final
+    instant — a gradient-free tunnel at std 0.25. Now every step of a live
+    cycle pays its phase velocity: downward speed while `was_up`, upward
+    speed after the crossing until re-raised, both clamped by `v_full`
+    (measured PD rate 0.013/step -> a committed press scores ~0.6). The
+    cycle's crossing fires the old 1.0 event bonus on top, and the whole
+    term goes silent after `target` pumps — the carry cone is what pays the
+    holding pose from there, so the ritual (raise, 3 pumps, hold the crown)
+    is the only monotone optimum.
+
+    The counter is published to `env._crown_pump_count` for `crown_carry`.
     """
 
     def __init__(self, cfg, env: ManagerBasedRlEnv):
         super().__init__(env)
         params = getattr(cfg, "params", {}) or {}
-        self.hi = float(params.get("hi", 1.20))
+        self.hi = float(params.get("hi", 1.60))
         self.lo = float(params.get("lo", 0.90))
         self.target = int(params.get("target", 3))
+        self.v_full = float(params.get("v_full", 0.02))
         n, dev = env.num_envs, env.device
         self._count = torch.zeros(n, device=dev, dtype=torch.long)
         self._was_up = torch.zeros(n, device=dev, dtype=torch.bool)
+        self._prev: torch.Tensor | None = None
 
     def reset(self, env_ids):
         if isinstance(env_ids, slice) or env_ids is None:
@@ -169,16 +185,35 @@ class CrownPumps(ManagerTermBase):
                 env_ids if env_ids is not None else slice(None)]
         self._count[env_ids] = 0
         self._was_up[env_ids] = False
+        if self._prev is not None:           # no fake velocity across resets
+            self._prev[env_ids] = _arm_signal(env)[env_ids]
 
     def __call__(self, env: ManagerBasedRlEnv, **_params) -> torch.Tensor:
         lift = _arm_signal(env)
-        fell = self._was_up & (lift < self.lo)     # a press-down completed
-        self._was_up = lift > self.hi
+        v = lift if self._prev is None else lift - self._prev
+        self._prev = lift.clone()
+        up = self._was_up                       # this step's phase label
+        crossed = lift < self.lo
+        fell = up & crossed                     # a press-down completed
+        # LATCHING hysteresis (v5): up stays set through the middle band and
+        # clears only at `lo`; sets at `hi`. v4 cleared in the band — dead.
+        self._was_up = (lift > self.hi) | (up & ~crossed)
         self._count += fell.long()
-        # v3: publish the running tally for `crown_carry` (same tensor object,
-        # live-read — one counter, two consumers, stated once per choreography)
+        self._count.clamp_(max=self.target)   # the choreography ends at three;
+        # carry's >= gate stays honest either way, but the published tally
+        # should read like counted pumps, not like an unbounded oscillator.
+        live = (self._count < self.target).float()
+        # Phase-directed payment: `up` state buys downward velocity, `down`
+        # state buys upward. There is no farmable fixed point: mid-band
+        # jitter while `down` pays only its upward half, which drags the
+        # signal to `hi` and hands the cycle to the press phase — a policy
+        # that starts wobbling ends up pumping. No `count > 0` precondition:
+        # the first press-down must be paid too, it is the behaviour we are
+        # teaching (the raise that precedes it is `claws_raised`'s job).
+        dense = torch.where(up, (-v).clamp(0.0, self.v_full),
+                            v.clamp(0.0, self.v_full)) / self.v_full
         env._crown_pump_count = self._count
-        return (fell & (self._count <= self.target)).float()
+        return (dense + fell.float()) * live
 
 
 def crown_carry(env: ManagerBasedRlEnv, hi: float = 1.60, lo: float = 1.10,
