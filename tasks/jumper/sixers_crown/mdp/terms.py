@@ -175,6 +175,13 @@ class CrownPumps(ManagerTermBase):
         self.target = int(params.get("target", 3))
         self.v_full = float(params.get("v_full", 0.02))
         n, dev = env.num_envs, env.device
+        # v5b: the reward manager calls `func.reset(env_ids=...)` with NO env
+        # argument (`reward_manager.py:113`), so the signal re-read below
+        # needs the env kept by reference. v5's reset referenced a bare
+        # `env` name -> NameError on the first episode end; the 5-iteration
+        # Colab smoke ran long enough to terminate episodes and died there,
+        # while a 2-iteration local run never called reset and looked clean.
+        self._env = env
         self._count = torch.zeros(n, device=dev, dtype=torch.long)
         self._was_up = torch.zeros(n, device=dev, dtype=torch.bool)
         self._prev: torch.Tensor | None = None
@@ -186,7 +193,7 @@ class CrownPumps(ManagerTermBase):
         self._count[env_ids] = 0
         self._was_up[env_ids] = False
         if self._prev is not None:           # no fake velocity across resets
-            self._prev[env_ids] = _arm_signal(env)[env_ids]
+            self._prev[env_ids] = _arm_signal(self._env)[env_ids]
 
     def __call__(self, env: ManagerBasedRlEnv, **_params) -> torch.Tensor:
         lift = _arm_signal(env)
