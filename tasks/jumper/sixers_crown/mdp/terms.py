@@ -110,6 +110,55 @@ def _yaw_rad(env: ManagerBasedRlEnv) -> torch.Tensor:
     return torch.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
 
 
+def _trunk_z(env: ManagerBasedRlEnv) -> torch.Tensor:
+    """Trunk height above the environment's own floor (metres)."""
+    robot = env.scene["robot"]
+    return robot.data.root_link_pos_w[:, 2] - env.scene.env_origins[:, 2]
+
+
+def stance_gate(env: ManagerBasedRlEnv, floor: float = 0.062,
+                width: float = 0.012) -> torch.Tensor:
+    """v6 (THE FLOP FIX): 1 standing tall, 0 flopped, smooth between.
+
+    The v5b run trained the choreography and then lay down to do it: measured
+    on `model_5997` (`probe_stance.py`, 2026-12-14), the PD's own idle stance
+    settles at **0.099 m** and the policy holds **0.058 m** — deterministic
+    and sampled actions alike, so it was neither a render artefact nor play
+    contamination. Root cause is arithmetic, not behavioural: crown layers on
+    `flat`, whose reward table carries **no height term at all** (`too_low`,
+    `low_stance`, `body_height_hold` live in `five_foot`, and only the dunk
+    inherits them), so 8/step of pump income is torso-blind and flopping is
+    the cheapest way to swing the arms. The dunk needed the opposite licence
+    (v12.5: the crouch IS the push pose) — a celebration has no such excuse,
+    standing is what celebrating looks like.
+
+    The lines are measured, not guessed (`verify_gate.py` 2026-12-14 height
+    profile): no-action idle 0.099, arm-press 0.097-1.03, **raised-claw pose
+    0.083**, v5b flop 0.058. `floor` 0.062 (full gate open by 0.074) leaves
+    the raised pose fully paid with 14 mm of margin above the flop — the
+    first cut at 0.080 gated *the celebration itself* out of existence
+    (raised pose measured 0.079-0.083), which is how this term was nearly
+    wrong in the other direction. `width` 0.012 gives the climb a gradient:
+    at a hard cliff every flopped state reads identically zero and the
+    policy cannot see *up*. Every celebration income multiplies by this.
+    """
+    return ((_trunk_z(env) - floor) / width).clamp(0.0, 1.0)
+
+
+def low_stance(env: ManagerBasedRlEnv, target_height: float = 0.079) -> torch.Tensor:
+    """Squared fraction of the stance the trunk sits below (0 at/above).
+
+    five_foot's term, re-implemented here rather than imported: crown builds
+    on `flat` and the five_foot package drags a world the task must not have.
+    Same normalisation rationale (weight reads as stance fractions, not m^2).
+    Complements the gate: the gate is the cliff at 0.062, this is the smooth
+    slope that points out of it — at the measured 0.058 flop it charges
+    0.07/unit-weight per step, at the working stance (0.079+) exactly zero.
+    """
+    return (((target_height - _trunk_z(env)).clamp(min=0.0)
+             / target_height).square())
+
+
 def turn_away(env: ManagerBasedRlEnv, target_yaw: float = 3.14159265) -> torch.Tensor:
     """1 facing `target_yaw`; the spawn yaw is pinned at 0, so away = pi."""
     err = torch.remainder(_yaw_rad(env) - target_yaw + torch.pi, 2.0 * torch.pi) - torch.pi
@@ -132,10 +181,14 @@ def claws_raised(env: ManagerBasedRlEnv, lo: float = 1.10, hi: float = 1.60,
     chain raise -> dip -> pump -> carry now points forward at every step.
     `env.episode_length_buf` counts policy steps since the env's last reset
     (`manager_based_rl_env.py:453`), so the cap is per-episode, not global.
+
+    v6: multiplied by `stance_gate` — a flopped crab does not get paid for
+    waving its claws (measured 0.058 m against a 0.079 m working stance; see
+    `stance_gate`).
     """
     ramp = ((_arm_signal(env) - lo) / (hi - lo)).clamp(0.0, 1.0)
     gate = (env.episode_length_buf <= cap_steps).float()
-    return ramp * gate
+    return ramp * gate * stance_gate(env)
 
 
 class CrownPumps(ManagerTermBase):
@@ -174,6 +227,8 @@ class CrownPumps(ManagerTermBase):
         self.lo = float(params.get("lo", 0.90))
         self.target = int(params.get("target", 3))
         self.v_full = float(params.get("v_full", 0.02))
+        self.stance_floor = float(params.get("stance_floor", 0.080))
+        self.stance_width = float(params.get("stance_width", 0.012))
         n, dev = env.num_envs, env.device
         # v5b: the reward manager calls `func.reset(env_ids=...)` with NO env
         # argument (`reward_manager.py:113`), so the signal re-read below
@@ -199,9 +254,14 @@ class CrownPumps(ManagerTermBase):
         lift = _arm_signal(env)
         v = lift if self._prev is None else lift - self._prev
         self._prev = lift.clone()
+        standing = stance_gate(env, self.stance_floor, self.stance_width)
         up = self._was_up                       # this step's phase label
         crossed = lift < self.lo
-        fell = up & crossed                     # a press-down completed
+        # v6: a press-down only COUNTS as a pump while standing. The state
+        # machine still advances (prev/latch must keep tracking the arm or a
+        # stand-back-up would credit a press that never happened upright), but
+        # the flopped version of the ritual is incomeless AND uncounted.
+        fell = up & crossed & (standing > 0.5)
         # LATCHING hysteresis (v5): up stays set through the middle band and
         # clears only at `lo`; sets at `hi`. v4 cleared in the band — dead.
         self._was_up = (lift > self.hi) | (up & ~crossed)
@@ -220,7 +280,7 @@ class CrownPumps(ManagerTermBase):
         dense = torch.where(up, (-v).clamp(0.0, self.v_full),
                             v.clamp(0.0, self.v_full)) / self.v_full
         env._crown_pump_count = self._count
-        return (dense + fell.float()) * live
+        return (dense + fell.float()) * live * standing
 
 
 def crown_carry(env: ManagerBasedRlEnv, hi: float = 1.60, lo: float = 1.10,
@@ -248,4 +308,4 @@ def crown_carry(env: ManagerBasedRlEnv, hi: float = 1.60, lo: float = 1.10,
     done = (count >= required).float() if count is not None else torch.zeros(
         env.num_envs, device=env.device)
     cone = ((_arm_signal(env) - lo) / (hi - lo)).clamp(0.0, 1.0)
-    return cone * done
+    return cone * done * stance_gate(env)
